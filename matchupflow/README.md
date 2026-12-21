@@ -1,0 +1,114 @@
+# MatchupFlow on Databricks
+
+Live trend lines of points scored and projected points for every matchup in the
+ESPN fantasy league, rebuilt from the old `MatchupPointFlow_*` Lambdas.
+
+```
+ESPN fantasy API ──► poll_espn job (serverless, every 5 min while games are live)
+                          │
+                          ▼
+                 Lakebase Postgres: matchupflow.team_snapshots / teams / raw_snapshots
+                          │
+                          ▼
+                 Databricks App (Streamlit) ◄── league owners sign in
+```
+
+| Piece | Where |
+|---|---|
+| Polling job | `job/poll_espn.py`, job `matchupflow-poll-espn` |
+| Database | Lakebase Autoscaling project `matchupflow`, branch `production`, database `databricks_postgres`, schema `matchupflow` |
+| App | `app/`, Databricks App `matchupflow` |
+| Everything above | `databricks.yml` (one Asset Bundle) |
+
+## What the job collects
+
+Each poll calls ESPN's (unofficial) v3 API at
+`lm-api-reads.fantasy.espn.com/.../leagues/{league}?view=mMatchupScore&view=mScoreboard`
+and stores, per team per matchup:
+
+- `points`: `totalPointsLive`, the live score
+- `projected_live`: `totalProjectedPointsLive`, points so far plus the remaining projection
+- `projected_pregame`: `totalProjectedPoints`
+- `win_probability`: ESPN's live win probability
+- starters in play, yet to play and done, from the NFL schedule
+
+A run exits after two small ESPN calls unless an NFL game in the current week is
+within its kickoff-to-4.5-hours window. Rows are written only when a matchup's numbers
+changed, and the raw ESPN response is kept in `raw_snapshots` (as `jsonb`) for those
+polls, so fields can be re-derived if ESPN changes its shape.
+
+ESPN keeps no history of how projections moved during a week, so trend lines start
+when polling starts.
+
+## First-time setup
+
+You need the Databricks CLI (v1.0 or later) logged in to the workspace:
+`databricks auth login --host https://dbc-33e4d251-df4c.cloud.databricks.com`.
+
+1. **Create the league group** (the app is shared with it). Put the owners' emails in
+   a file, one per line, or start with just yours:
+
+   ```bash
+   pip install databricks-sdk
+   python scripts/add_league_members.py owners.txt
+   ```
+
+2. **Deploy** from this folder:
+
+   ```bash
+   databricks bundle deploy
+   ```
+
+   This creates the Lakebase project, the `matchupflow` secret scope, the app and the
+   scheduled job. Lakebase support in bundles is Beta. If the first deploy stops
+   partway, run it again.
+
+3. **Store the ESPN cookies** (the league is private):
+
+   ```bash
+   scripts/setup_secrets.sh
+   ```
+
+4. **Start the app and run the job once**:
+
+   ```bash
+   databricks bundle run dashboard          # starts the app and prints its URL
+   databricks bundle run poll_espn          # creates the tables and grants the app read access
+   ```
+
+   The first job run creates the `matchupflow` schema and grants the app's service
+   principal `SELECT` on it. If the app was deployed after that run, just run the job
+   again.
+
+## Sharing with the league
+
+Owners need to be users in the workspace and members of `matchupflow-league`.
+`scripts/add_league_members.py` does both. They open the app URL and sign in with
+their email. They need no other permissions. To keep them out of notebooks and SQL,
+remove the "Workspace access" and "Databricks SQL access" entitlements from them in
+Settings > Identity and access.
+
+## Day to day
+
+- **Cookies expired** (the job fails with "ESPN returned 401"): sign in to ESPN in a
+  browser, then rerun `scripts/setup_secrets.sh`.
+- **Offseason**: `databricks bundle deploy --var poll_pause_status=PAUSED`.
+- **Different cadence**: override `poll_cron` (Quartz syntax, US Eastern).
+- **Cost**: each idle poll is a few seconds of serverless compute and Lakebase scales to
+  zero after 5 idle minutes. Check `system.billing.usage` after the first game day.
+
+## Local development
+
+```bash
+# Print the current week's matchups without writing anything
+ESPN_S2=... ESPN_SWID='{...}' python job/poll_espn.py --league-id 111414 --dry-run --force
+
+# Write to a local Postgres instead of Lakebase
+MATCHUPFLOW_DSN=postgresql://user:pw@localhost/db ESPN_S2=... ESPN_SWID=... \
+  python job/poll_espn.py --league-id 111414 --force
+
+# Run the app against the same database
+cd app && MATCHUPFLOW_DSN=postgresql://user:pw@localhost/db streamlit run app.py
+```
+
+`tests/` has unit tests for the ESPN parsing: `pip install pytest requests && pytest tests`.

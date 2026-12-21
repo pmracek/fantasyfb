@@ -1,0 +1,96 @@
+bundle:
+  name: matchupflow
+
+variables:
+  league_id:
+    description: ESPN fantasy football league id
+    default: "111414"
+  secret_scope:
+    description: Secret scope holding the ESPN espn_s2 and swid cookies
+    default: matchupflow
+  league_group:
+    description: Workspace group of league owners who can open the app
+    default: matchupflow-league
+  poll_cron:
+    description: >
+      When the polling job runs (Quartz cron, US Eastern). Every 5 minutes, 9am to
+      1am, Thursday through Monday night. Each run exits in seconds unless an NFL
+      game is live.
+    default: "0 0/5 0,9-23 ? * TUE,THU,FRI,SAT,SUN,MON"
+  poll_pause_status:
+    description: Set to PAUSED in the offseason
+    default: UNPAUSED
+
+targets:
+  prod:
+    default: true
+    mode: production
+    workspace:
+      host: https://dbc-33e4d251-df4c.cloud.databricks.com
+      root_path: /Workspace/Users/${workspace.current_user.userName}/.bundle/${bundle.name}/${bundle.target}
+
+resources:
+  # Lakebase Autoscaling project. Creating it also creates the "production" branch,
+  # its "primary" read-write endpoint and the "databricks_postgres" database.
+  postgres_projects:
+    lakebase:
+      project_id: matchupflow
+      display_name: MatchupFlow
+      pg_version: 17
+      default_endpoint_settings:
+        autoscaling_limit_min_cu: 0.5
+        autoscaling_limit_max_cu: 1
+        # Scale to zero after 5 idle minutes between polls and page views.
+        suspend_timeout_duration: 300s
+
+  secret_scopes:
+    espn_cookies:
+      name: ${var.secret_scope}
+
+  apps:
+    dashboard:
+      name: matchupflow
+      description: Live points vs projected points for every matchup in the league
+      source_code_path: ./app
+      resources:
+        - name: lakebase
+          postgres:
+            branch: ${resources.postgres_projects.lakebase.name}/branches/production
+            database: ${resources.postgres_projects.lakebase.name}/branches/production/databases/databricks-postgres
+            permission: CAN_CONNECT_AND_CREATE
+      permissions:
+        - group_name: ${var.league_group}
+          level: CAN_USE
+
+  jobs:
+    poll_espn:
+      name: matchupflow-poll-espn
+      description: Snapshot live ESPN fantasy matchup scores into Lakebase while NFL games are live
+      max_concurrent_runs: 1
+      timeout_seconds: 600
+      schedule:
+        quartz_cron_expression: ${var.poll_cron}
+        timezone_id: America/New_York
+        pause_status: ${var.poll_pause_status}
+      tasks:
+        - task_key: poll
+          environment_key: default
+          spark_python_task:
+            python_file: ./job/poll_espn.py
+            parameters:
+              - --league-id
+              - ${var.league_id}
+              - --secret-scope
+              - ${var.secret_scope}
+              - --endpoint
+              - ${resources.postgres_projects.lakebase.name}/branches/production/endpoints/primary
+              - --app-role
+              - ${resources.apps.dashboard.service_principal_client_id}
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "4"
+            dependencies:
+              - databricks-sdk>=0.81.0
+              - psycopg[binary]>=3.2
+              - requests>=2.31

@@ -13,12 +13,14 @@ Settings > Identity and access.
 Usage:
     python scripts/add_league_members.py owners.txt            # one email per line
     python scripts/add_league_members.py --group my-group a@x.com b@y.com
-Requires: pip install databricks-sdk  (uses your Databricks CLI profile)
+Requires: pip install databricks-sdk, and a CLI profile for the workspace:
+    databricks auth login --host https://dbc-33e4d251-df4c.cloud.databricks.com --profile matchupflow
 """
 
 from __future__ import annotations
 
 import argparse
+import configparser
 import os
 import sys
 
@@ -37,14 +39,49 @@ def read_emails(items: list[str]) -> list[str]:
     return sorted({e.lower() for e in emails})
 
 
+WORKSPACE_HOST = "https://dbc-33e4d251-df4c.cloud.databricks.com"
+
+
+def profile_for_host(host: str) -> str | None:
+    """Name of the ~/.databrickscfg profile that points at host, if there is one."""
+    cfg = configparser.ConfigParser()
+    cfg.read(os.path.expanduser(os.environ.get("DATABRICKS_CONFIG_FILE", "~/.databrickscfg")))
+    want = host.rstrip("/").lower()
+    for name in [cfg.default_section, *cfg.sections()]:
+        if cfg.get(name, "host", fallback="").rstrip("/").lower() == want:
+            return name
+    return None
+
+
+def workspace_client(profile: str | None, host: str) -> WorkspaceClient:
+    """Connect to the MatchupFlow workspace and refuse to touch any other one."""
+    profile = profile or profile_for_host(host)
+    if not profile:
+        sys.exit(
+            f"No Databricks CLI profile for {host}. Run:\n"
+            f"  databricks auth login --host {host} --profile matchupflow\n"
+            "then rerun with --profile matchupflow."
+        )
+    w = WorkspaceClient(profile=profile)
+    if w.config.host.rstrip("/").lower() != host.rstrip("/").lower():
+        sys.exit(f"Profile {profile!r} points at {w.config.host}, not {host}. Pick another --profile.")
+    return w
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description="Add league owners to the MatchupFlow app group")
     p.add_argument("emails", nargs="*", help="emails, or files with one email per line")
     p.add_argument("--group", default="matchupflow-league")
-    p.add_argument("--profile", default=os.environ.get("DATABRICKS_CONFIG_PROFILE"))
+    p.add_argument(
+        "--profile",
+        default=os.environ.get("DATABRICKS_CONFIG_PROFILE"),
+        help="CLI profile (default: $DATABRICKS_CONFIG_PROFILE, else the profile for --host)",
+    )
+    p.add_argument("--host", default=WORKSPACE_HOST, help="workspace the app lives in")
     args = p.parse_args()
 
-    w = WorkspaceClient(profile=args.profile)
+    w = workspace_client(args.profile, args.host)
+    print(f"Using {w.config.host} (profile {w.config.profile})")
 
     groups = list(w.groups.list(filter=f'displayName eq "{args.group}"'))
     if groups:

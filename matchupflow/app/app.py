@@ -189,7 +189,17 @@ def render_week(season: int, week: int, show_projection: bool, show_wp: bool) ->
     render_matchups(df, show_projection, show_wp)
 
 
+def carry_forward(df: pd.DataFrame) -> pd.DataFrame:
+    """The job only writes a matchup when its numbers change, so extend each team's
+    last value to the newest snapshot. Lines then run to the same point in time."""
+    last_ts = df["snapshot_ts"].max()
+    latest = df.sort_values("snapshot_ts").groupby("team_id").tail(1)
+    stale = latest[latest["snapshot_ts"] < last_ts].assign(snapshot_ts=last_ts)
+    return pd.concat([df, stale], ignore_index=True).sort_values("snapshot_ts")
+
+
 def render_matchups(df: pd.DataFrame, show_projection: bool, show_wp: bool) -> None:
+    df = carry_forward(df)
     theme = "dark" if st.context.theme.type == "dark" else "light"
     colors = TEAM_COLORS[theme]
     xmap, ticks, labels = game_time_axis(df["snapshot_ts"])

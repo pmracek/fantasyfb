@@ -1,7 +1,10 @@
 import sys
 from datetime import date, datetime
 from pathlib import Path
+from unittest.mock import Mock, create_autospec
 from zoneinfo import ZoneInfo
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "job"))
 
@@ -73,6 +76,47 @@ def test_app_starts_only_on_game_days(monkeypatch):
 def test_app_starts_even_if_the_database_fails(monkeypatch):
     games = [game(2026, 12, 31, 20, 15)]
     assert run_main(monkeypatch, "2026-12-31", games, True) == ["schedule", "store", "app", "failed"]
+
+
+def refresh_calls(monkeypatch, state, start_deployment="IN_PROGRESS", earlier_fails=False):
+    """Run refresh_app against a mocked Databricks client and list the calls that matter."""
+    sdk = pytest.importorskip("databricks.sdk")
+    from databricks.sdk.errors import OperationFailed
+    from databricks.sdk.service import apps as a
+
+    def app(state, pending=None):
+        return a.App(
+            name="app", compute_status=a.ComputeStatus(state=a.ComputeState(state)),
+            active_deployment=a.AppDeployment(source_code_path="/src"),
+            pending_deployment=pending,
+        )
+
+    pending = a.AppDeployment(
+        deployment_id="d1", status=a.AppDeploymentStatus(state=a.AppDeploymentState(start_deployment))
+    )
+    api = create_autospec(a.AppsAPI, instance=True)
+    api.get.return_value = app(state)
+    api.start.return_value.result.return_value = app("ACTIVE", pending)
+    api.wait_get_app_active.return_value = app("ACTIVE", pending)
+    if earlier_fails:
+        api.wait_get_deployment_app_succeeded.side_effect = OperationFailed("bad deploy")
+    monkeypatch.setattr(sdk, "WorkspaceClient", lambda: Mock(apps=api))
+    pp.refresh_app("app")
+    assert api.deploy.call_args.args[1].source_code_path == "/src"
+    return [c[0] for c in api.method_calls if c[0] != "get"]
+
+
+def test_stopped_app_waits_for_its_own_redeploy_before_deploying(monkeypatch):
+    steps = ["start", "wait_get_deployment_app_succeeded", "deploy"]
+    assert refresh_calls(monkeypatch, "STOPPED") == steps
+    assert refresh_calls(monkeypatch, "STOPPED", earlier_fails=True) == steps
+    assert refresh_calls(monkeypatch, "STOPPED", "SUCCEEDED") == ["start", "deploy"]
+
+
+def test_running_or_starting_app_is_not_started_again(monkeypatch):
+    assert refresh_calls(monkeypatch, "ACTIVE") == ["deploy"]
+    assert refresh_calls(monkeypatch, "STARTING") == [
+        "wait_get_app_active", "wait_get_deployment_app_succeeded", "deploy"]
 
 
 def test_live_window_matches_poll_job():

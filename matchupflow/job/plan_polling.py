@@ -194,13 +194,25 @@ def store_games(games: list[dict], season: int, endpoint: str, database: str, ap
 def refresh_app(name: str) -> None:
     """Start the app if it is stopped, then redeploy its current code."""
     from databricks.sdk import WorkspaceClient
-    from databricks.sdk.service.apps import AppDeployment, AppDeploymentMode, ComputeState
+    from databricks.sdk.errors import OperationFailed
+    from databricks.sdk.service.apps import AppDeployment, AppDeploymentMode, AppDeploymentState, ComputeState
 
     w = WorkspaceClient()
     app = w.apps.get(name)
     source = app.active_deployment.source_code_path if app.active_deployment else app.default_source_code_path
-    if not (app.compute_status and app.compute_status.state == ComputeState.ACTIVE):
-        w.apps.start(name).result(timeout=timedelta(minutes=8))
+    state = app.compute_status.state if app.compute_status else None
+    if state == ComputeState.STARTING:
+        app = w.apps.wait_get_app_active(name, timeout=timedelta(minutes=8))
+    elif state != ComputeState.ACTIVE:
+        app = w.apps.start(name).result(timeout=timedelta(minutes=8))
+    # Starting an app also redeploys its last version, and a second deployment is rejected
+    # until that one finishes. If it fails, ours replaces it.
+    for d in (app.active_deployment, app.pending_deployment):
+        if d and d.status and d.status.state == AppDeploymentState.IN_PROGRESS:
+            try:
+                w.apps.wait_get_deployment_app_succeeded(name, d.deployment_id, timeout=timedelta(minutes=4))
+            except OperationFailed as e:
+                log.warning("Earlier deployment failed (%s); deploying again", e)
     w.apps.deploy(
         name, AppDeployment(source_code_path=source, mode=AppDeploymentMode.SNAPSHOT)
     ).result(timeout=timedelta(minutes=5))

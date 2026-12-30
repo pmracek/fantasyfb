@@ -26,8 +26,14 @@ def test_sunday_covers_london_through_night_game():
     assert pp.plan(games, date(2026, 10, 4), ALL_DAY) == ("0 0/5 6-14,17-21 ? * *", False)
 
 
-def test_no_games_pauses():
-    assert pp.plan([game(2026, 12, 31, 20, 15)], date(2026, 12, 30), ALL_DAY) == (ALL_DAY, True)
+def test_day_without_games_lines_up_the_next_game_day():
+    games = [game(2026, 12, 31, 20, 15), game(2027, 1, 2, 16, 30)]
+    assert pp.plan(games, date(2026, 12, 30), ALL_DAY) == ("0 0/5 17-21 31 12 ?", False)
+    assert pp.plan(games, date(2027, 1, 1), ALL_DAY) == ("0 0/5 13-18 2 1 ?", False)
+
+
+def test_no_games_coming_up_pauses():
+    assert pp.plan([game(2026, 12, 31, 20, 15)], date(2027, 1, 5), ALL_DAY) == (ALL_DAY, True)
 
 
 def test_unknown_schedule_or_kickoff_polls_all_day():
@@ -35,6 +41,8 @@ def test_unknown_schedule_or_kickoff_polls_all_day():
     tbd = [game(2027, 1, 10, 3, 1, tbd=True)]
     assert pp.plan(tbd, date(2027, 1, 9), ALL_DAY) == (ALL_DAY, False)
     assert pp.plan(tbd, date(2027, 1, 10), ALL_DAY) == (ALL_DAY, False)
+    # Days earlier, unknown times only claim their own date.
+    assert pp.plan(tbd, date(2027, 1, 5), ALL_DAY) == ("0 0/5 6-21 9 1 ?", False)
 
 
 def test_live_window_matches_poll_job():

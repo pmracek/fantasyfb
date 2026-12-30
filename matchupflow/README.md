@@ -132,9 +132,10 @@ Deploying resets the polling job to its all-day schedule. Run
   browser, then rerun `scripts/setup_secrets.sh`.
 - **Offseason**: `databricks bundle deploy --var poll_pause_status=PAUSED` stops both jobs.
 - **When it polls**: `plan_polling` runs at 6am and 8am Eastern. It limits polling to the
-  hours when that day's NFL games can be live and pauses it on days without games. If it
-  can't read the NFL schedule, it polls all day. `python job/plan_polling.py --dry-run
-  --date 2026-12-31` prints the plan for a day.
+  hours when that day's NFL games can be live. On days without games it lines up the next
+  game day, and it pauses polling when none are coming up. If it can't read the NFL
+  schedule, it polls all day. `python job/plan_polling.py --dry-run --date 2026-12-31`
+  prints the plan for a day.
 - **Different cadence**: override `poll_cron`, the all-day schedule (Quartz syntax, US
   Pacific). The 5-minute interval on game days is set in `cron_for()` in `plan_polling.py`.
 - **Cost**: each idle poll is a few seconds of serverless compute and Lakebase scales to

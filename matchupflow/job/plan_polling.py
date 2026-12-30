@@ -3,7 +3,8 @@
 Runs as a small Databricks job early each morning. It reads the season's kickoff times
 from ESPN and updates the schedule of the polling job:
   - Games today: poll every 5 minutes, only in the hours when a game can be live.
-  - No games today: pause the polling job.
+  - No games today: line up the next game day by date, so polling still starts on time if
+    that morning's run of this job fails. Pause only when no games are coming up.
   - Schedule unavailable, or a kickoff time still to be announced: poll all day, so a
     problem here costs a few idle runs instead of a missed game.
 
@@ -34,6 +35,10 @@ PT = ZoneInfo("America/Los_Angeles")
 # Same window poll_espn.py treats as live.
 PREGAME_LEAD = timedelta(minutes=10)
 GAME_WINDOW = timedelta(hours=4, minutes=30)
+# How far ahead to look for the next game day.
+LOOKAHEAD_DAYS = 14
+# 9am to 1am Eastern, for an upcoming day whose kickoff times are still to be announced.
+ALL_DAY_HOURS = list(range(6, 22))
 
 
 def fetch_games(season: int, attempts: int = 3) -> list[dict]:
@@ -80,8 +85,10 @@ def polling_hours(games: list[dict], day: date) -> list[int] | None:
     return sorted(hours)
 
 
-def cron_for(hours: list[int]) -> str:
-    """Every 5 minutes in the given hours, e.g. [17, 18, 19] -> '0 0/5 17-19 ? * *'."""
+def cron_for(hours: list[int], on: date | None = None) -> str:
+    """Every 5 minutes in the given hours, e.g. [17, 18, 19] -> '0 0/5 17-19 ? * *'.
+
+    With `on`, only on that date: '0 0/5 17-19 31 12 ?'."""
     spans: list[list[int]] = []
     for h in hours:
         if spans and h == spans[-1][1] + 1:
@@ -89,7 +96,7 @@ def cron_for(hours: list[int]) -> str:
         else:
             spans.append([h, h])
     text = ",".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
-    return f"0 0/5 {text} ? * *"
+    return f"0 0/5 {text} {on.day} {on.month} ?" if on else f"0 0/5 {text} ? * *"
 
 
 def plan(games: list[dict] | None, day: date, fallback_cron: str) -> tuple[str, bool]:
@@ -97,9 +104,16 @@ def plan(games: list[dict] | None, day: date, fallback_cron: str) -> tuple[str, 
     hours = None if games is None else polling_hours(games, day)
     if hours is None:
         return fallback_cron, False
-    if not hours:
-        return fallback_cron, True
-    return cron_for(hours), False
+    if hours:
+        return cron_for(hours), False
+    for ahead in range(1, LOOKAHEAD_DAYS + 1):
+        next_day = day + timedelta(days=ahead)
+        hours = polling_hours(games, next_day)
+        if hours is None:
+            hours = ALL_DAY_HOURS
+        if hours:
+            return cron_for(hours, on=next_day), False
+    return fallback_cron, True
 
 
 def apply(job_id: int, cron: str, paused: bool) -> None:
@@ -198,7 +212,7 @@ def main(argv=None) -> None:
         games = None
 
     cron, paused = plan(games, day, args.fallback_cron)
-    log.info("%s: %s", day, "no games, polling paused" if paused else f"polling on '{cron}' ({PT.key})")
+    log.info("%s: %s", day, "no games coming up, polling paused" if paused else f"polling on '{cron}' ({PT.key})")
     if not args.dry_run:
         # Schedule first: a database problem must not cost us the day's polling.
         apply(args.poll_job_id, cron, paused)

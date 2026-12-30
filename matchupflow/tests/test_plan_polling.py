@@ -45,5 +45,35 @@ def test_unknown_schedule_or_kickoff_polls_all_day():
     assert pp.plan(tbd, date(2027, 1, 5), ALL_DAY) == ("0 0/5 6-21 9 1 ?", False)
 
 
+def run_main(monkeypatch, day, games, store_fails=False):
+    calls = []
+
+    def store(*a):
+        calls.append("store")
+        if store_fails:
+            raise RuntimeError("db down")
+
+    monkeypatch.setattr(pp, "fetch_games", lambda season: games)
+    monkeypatch.setattr(pp, "apply", lambda *a: calls.append("schedule"))
+    monkeypatch.setattr(pp, "store_games", store)
+    monkeypatch.setattr(pp, "refresh_app", lambda name: calls.append(name))
+    try:
+        pp.main(["--poll-job-id", "1", "--app-name", "app", "--date", day])
+    except RuntimeError:
+        calls.append("failed")
+    return calls
+
+
+def test_app_starts_only_on_game_days(monkeypatch):
+    games = [game(2026, 12, 31, 20, 15)]
+    assert run_main(monkeypatch, "2026-12-31", games) == ["schedule", "store", "app"]
+    assert run_main(monkeypatch, "2026-12-30", games) == ["schedule", "store"]
+
+
+def test_app_starts_even_if_the_database_fails(monkeypatch):
+    games = [game(2026, 12, 31, 20, 15)]
+    assert run_main(monkeypatch, "2026-12-31", games, True) == ["schedule", "store", "app", "failed"]
+
+
 def test_live_window_matches_poll_job():
     assert (pp.PREGAME_LEAD, pp.GAME_WINDOW) == (pe.PREGAME_LEAD, pe.GAME_WINDOW)

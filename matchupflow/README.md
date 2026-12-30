@@ -136,6 +136,9 @@ Deploying resets the polling job to its all-day schedule. Run
   game day, and it pauses polling when none are coming up. If it can't read the NFL
   schedule, it polls all day. `python job/plan_polling.py --dry-run --date 2026-12-31`
   prints the plan for a day.
+- **When the app runs**: on game days `plan_polling` also starts and redeploys the app,
+  because Free Edition stops apps after 24 hours. On other days, start it yourself with
+  `databricks bundle run dashboard`.
 - **Different cadence**: override `poll_cron`, the all-day schedule (Quartz syntax, US
   Pacific). The 5-minute interval on game days is set in `cron_for()` in `plan_polling.py`.
 - **Cost**: each idle poll is a few seconds of serverless compute and Lakebase scales to

@@ -100,7 +100,7 @@ resources:
       name: matchupflow-plan-polling
       description: Each morning, set the polling job's hours from the day's NFL kickoff times, and store them for the app
       max_concurrent_runs: 1
-      timeout_seconds: 600
+      timeout_seconds: 1200
       schedule:
         # 6am and 8am Eastern. The second run is a backup and catches late changes.
         quartz_cron_expression: "0 0 6,8 ? * *"
@@ -125,6 +125,8 @@ resources:
               - ${resources.postgres_projects.lakebase.name}/branches/production/endpoints/primary
               - --app-role
               - ${resources.apps.dashboard.service_principal_client_id}
+              - --app-name
+              - ${resources.apps.dashboard.name}
       environments:
         - environment_key: default
           spec:

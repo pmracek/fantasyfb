@@ -9,7 +9,9 @@ from ESPN and updates the schedule of the polling job:
     problem here costs a few idle runs instead of a missed game.
 
 It also stores the season's kickoff times in matchupflow.nfl_games, which the app uses to
-draw the whole week on its charts before the games are played.
+draw the whole week on its charts before the games are played. On game days it redeploys
+the app: Databricks Free Edition stops an app 24 hours after its last start or deploy, so a
+fresh one each morning lasts through the night game.
 
 Hours are in Pacific time because no NFL game window crosses midnight there, so one cron
 expression always covers a whole game day.
@@ -189,6 +191,22 @@ def store_games(games: list[dict], season: int, endpoint: str, database: str, ap
     log.info("Stored %d kickoff times.", len(games))
 
 
+def refresh_app(name: str) -> None:
+    """Start the app if it is stopped, then redeploy its current code."""
+    from databricks.sdk import WorkspaceClient
+    from databricks.sdk.service.apps import AppDeployment, AppDeploymentMode, ComputeState
+
+    w = WorkspaceClient()
+    app = w.apps.get(name)
+    source = app.active_deployment.source_code_path if app.active_deployment else app.default_source_code_path
+    if not (app.compute_status and app.compute_status.state == ComputeState.ACTIVE):
+        w.apps.start(name).result(timeout=timedelta(minutes=8))
+    w.apps.deploy(
+        name, AppDeployment(source_code_path=source, mode=AppDeploymentMode.SNAPSHOT)
+    ).result(timeout=timedelta(minutes=5))
+    log.info("App %s is running.", name)
+
+
 def main(argv=None) -> None:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--poll-job-id", type=int, default=0)
@@ -196,6 +214,7 @@ def main(argv=None) -> None:
     p.add_argument("--endpoint", default="projects/matchupflow/branches/production/endpoints/primary")
     p.add_argument("--database", default="databricks_postgres")
     p.add_argument("--app-role", default="", help="Postgres role of the app's service principal")
+    p.add_argument("--app-name", default="", help="App to start on game days")
     p.add_argument("--date", type=date.fromisoformat, help="Plan this day instead of today")
     p.add_argument("--dry-run", action="store_true", help="Print the plan without applying it")
     args = p.parse_args(argv)
@@ -213,11 +232,18 @@ def main(argv=None) -> None:
 
     cron, paused = plan(games, day, args.fallback_cron)
     log.info("%s: %s", day, "no games coming up, polling paused" if paused else f"polling on '{cron}' ({PT.key})")
-    if not args.dry_run:
-        # Schedule first: a database problem must not cost us the day's polling.
-        apply(args.poll_job_id, cron, paused)
+    game_day = games is None or polling_hours(games, day) != []  # unknown counts as a game day
+    log.info("App: %s", "start for today's games" if game_day else "no games today, leave as is")
+    if args.dry_run:
+        return
+    # Schedule first: a database or app problem must not cost us the day's polling.
+    apply(args.poll_job_id, cron, paused)
+    try:
         if games:
             store_games(games, season, args.endpoint, args.database, args.app_role)
+    finally:
+        if game_day and args.app_name:
+            refresh_app(args.app_name)
 
 
 if __name__ == "__main__":

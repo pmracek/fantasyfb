@@ -81,7 +81,46 @@ CREATE TABLE IF NOT EXISTS matchupflow.team_snapshots (
 
 CREATE INDEX IF NOT EXISTS team_snapshots_week_idx
     ON matchupflow.team_snapshots (season, matchup_period, snapshot_ts);
+
+-- v2: playoff tier per matchup, owner names, player swings, all-play groups
+ALTER TABLE matchupflow.team_snapshots ADD COLUMN IF NOT EXISTS tier text;
+ALTER TABLE matchupflow.teams ADD COLUMN IF NOT EXISTS owner text;
+
+CREATE TABLE IF NOT EXISTS matchupflow.player_snapshots (
+    snapshot_ts     timestamptz NOT NULL,
+    season          integer     NOT NULL,
+    matchup_period  integer     NOT NULL,
+    scoring_period  integer     NOT NULL,
+    team_id         integer     NOT NULL,
+    player_id       bigint      NOT NULL,
+    player_name     text        NOT NULL,
+    position        text,
+    lineup_slot     integer     NOT NULL,
+    points          numeric(7,2) NOT NULL,
+    projected       numeric(7,2),
+    game_state      text,
+    PRIMARY KEY (season, matchup_period, team_id, player_id, snapshot_ts)
+);
+
+CREATE INDEX IF NOT EXISTS player_snapshots_week_idx
+    ON matchupflow.player_snapshots (season, matchup_period, snapshot_ts);
+
+-- How the app groups teams each week: head-to-head matchups or all-play pools.
+CREATE TABLE IF NOT EXISTS matchupflow.groups (
+    season          integer NOT NULL,
+    matchup_period  integer NOT NULL,
+    group_id        text    NOT NULL,
+    kind            text    NOT NULL,   -- 'h2h', 'allplay' or 'other'
+    label           text,
+    sort_order      integer NOT NULL,
+    winners         integer,            -- all-play: how many top scores win/advance
+    team_id         integer NOT NULL,
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (season, matchup_period, group_id, team_id)
+);
 """
+
+POSITIONS = {1: "QB", 2: "RB", 3: "WR", 4: "TE", 5: "K", 16: "D/ST"}
 
 
 # --------------------------------------------------------------------------- ESPN
@@ -204,6 +243,23 @@ class TeamSnapshot:
     players_yet_to_play: int
     players_in_play: int
     players_done: int
+    tier: str | None = None
+
+
+@dataclass
+class PlayerSnapshot:
+    snapshot_ts: datetime
+    season: int
+    matchup_period: int
+    scoring_period: int
+    team_id: int
+    player_id: int
+    player_name: str
+    position: str | None
+    lineup_slot: int
+    points: float
+    projected: float | None
+    game_state: str
 
 
 def _starter_states(side: dict, games: dict[int, dict], now: datetime) -> dict[str, int]:
@@ -280,20 +336,176 @@ def parse_matchups(
                     players_yet_to_play=states["pre"],
                     players_in_play=states["live"],
                     players_done=states["final"] + states["none"],
+                    tier=m.get("playoffTierType"),
                 )
             )
     return rows
 
 
+def parse_players(
+    data: dict,
+    season: int,
+    matchup_period: int,
+    scoring_period: int,
+    games: dict[int, dict],
+    now: datetime,
+) -> list[PlayerSnapshot]:
+    """One row per starter: actual and pregame projected points for this scoring period."""
+    rows: list[PlayerSnapshot] = []
+    for m in data.get("schedule", []):
+        if m.get("matchupPeriodId") != matchup_period:
+            continue
+        for side in (m.get("home"), m.get("away")):
+            if not side:
+                continue
+            for entry in side.get("rosterForCurrentScoringPeriod", {}).get("entries", []):
+                slot = entry.get("lineupSlotId")
+                if slot in (BENCH_SLOT, IR_SLOT):
+                    continue
+                pool = entry.get("playerPoolEntry", {})
+                player = pool.get("player", {})
+                stats = {
+                    s.get("statSourceId"): s.get("appliedTotal")
+                    for s in player.get("stats", [])
+                    if s.get("scoringPeriodId") == scoring_period
+                }
+                actual = stats.get(0, pool.get("appliedStatTotal")) or 0.0
+                proj = stats.get(1)
+                rows.append(
+                    PlayerSnapshot(
+                        snapshot_ts=now,
+                        season=season,
+                        matchup_period=matchup_period,
+                        scoring_period=scoring_period,
+                        team_id=side["teamId"],
+                        player_id=player.get("id") or entry.get("playerId"),
+                        player_name=player.get("fullName") or str(entry.get("playerId")),
+                        position=POSITIONS.get(player.get("defaultPositionId")),
+                        lineup_slot=slot,
+                        points=round(float(actual), 2),
+                        projected=round(float(proj), 2) if proj is not None else None,
+                        game_state=game_state(games.get(player.get("proTeamId")), now),
+                    )
+                )
+    return rows
+
+
 def parse_teams(status: dict) -> list[dict]:
+    members = {m.get("id"): m for m in status.get("members", [])}
+
+    def owner(t: dict) -> str | None:
+        names = []
+        for oid in t.get("owners", []):
+            m = members.get(oid, {})
+            name = f"{m.get('firstName', '')} {m.get('lastName', '')}".strip().title()
+            if name and name not in names:
+                names.append(name)
+        return ", ".join(names) or None
+
     return [
         {
             "team_id": t["id"],
             "name": (t.get("name") or f"{t.get('location', '')} {t.get('nickname', '')}").strip(),
             "abbrev": t.get("abbrev"),
+            "owner": owner(t),
         }
         for t in status.get("teams", [])
     ]
+
+
+# ----------------------------------------------------------------- league format
+
+
+def build_groups(
+    data: dict,
+    matchup_period: int,
+    regular_season_periods: int,
+    team_ids: list[int],
+    prev_period_scores: "callable | None" = None,
+) -> list[dict]:
+    """How this league's week is played, as rows for matchupflow.groups.
+
+    League format (set by the commissioner, not ESPN):
+      - Week 1 is all-play: the top half of scores get a win.
+      - Other regular-season weeks are ESPN's head-to-head matchups.
+      - Playoff round 1: two semifinals (ESPN WINNERS_BRACKET); the 8 other teams
+        (LOSERS_CONSOLATION_LADDER) play all-play and the top 4 advance.
+      - Playoff round 2: championship (WINNERS_BRACKET), 3rd place game
+        (WINNERS_CONSOLATION_LADDER), and the 4 consolation teams that advanced play a
+        final all-play for one winner. ESPN still pairs consolation teams; those
+        pairings are ignored.
+    """
+    rows: list[dict] = []
+
+    def add(group_id, kind, label, order, teams, winners=None):
+        for t in teams:
+            rows.append(
+                {"group_id": group_id, "kind": kind, "label": label, "sort_order": order,
+                 "winners": winners, "team_id": t}
+            )
+
+    schedule = [m for m in data.get("schedule", []) if m.get("matchupPeriodId") == matchup_period]
+
+    def teams_of(m):
+        return [s["teamId"] for s in (m.get("home"), m.get("away")) if s]
+
+    if matchup_period == 1:
+        add("allplay", "allplay", f"Week 1 all-play: top {len(team_ids) // 2} win", 0,
+            sorted(team_ids), winners=len(team_ids) // 2)
+        return rows
+
+    if matchup_period <= regular_season_periods:
+        for i, m in enumerate(sorted(schedule, key=lambda m: m["id"])):
+            add(f"m{m['id']}", "h2h", None, i, teams_of(m))
+        return rows
+
+    playoff_round = matchup_period - regular_season_periods
+    winners_bracket = [m for m in schedule if m.get("playoffTierType") == "WINNERS_BRACKET"]
+    third_place = [m for m in schedule if m.get("playoffTierType") == "WINNERS_CONSOLATION_LADDER"]
+    consolation = sorted(
+        {t for m in schedule if m.get("playoffTierType") == "LOSERS_CONSOLATION_LADDER" for t in teams_of(m)}
+    )
+    order = 0
+    for m in winners_bracket:
+        add(f"m{m['id']}", "h2h", "Championship" if len(winners_bracket) == 1 else "Semifinal",
+            order, teams_of(m))
+        order += 1
+    for m in third_place:
+        add(f"m{m['id']}", "h2h", "3rd place game", order, teams_of(m))
+        order += 1
+    if not consolation:
+        return rows
+    if playoff_round == 1:
+        add("consolation", "allplay", f"Consolation all-play: top 4 advance", order,
+            consolation, winners=4)
+        return rows
+
+    # Round 2: the 4 consolation teams with the best scores last week advance.
+    finalists: list[int] = []
+    if prev_period_scores is not None:
+        prev = prev_period_scores()
+        finalists = sorted(
+            sorted(consolation, key=lambda t: prev.get(t, 0.0), reverse=True)[:4]
+        )
+    if finalists:
+        add("consolation", "allplay", "Consolation final: top score wins", order, finalists, winners=1)
+        order += 1
+    others = [t for t in consolation if t not in finalists]
+    if others:
+        add("other", "other", "Season over", order, others)
+    return rows
+
+
+def period_scores(data: dict, matchup_period: int) -> dict[int, float]:
+    """Final points per team for a past matchup period."""
+    scores: dict[int, float] = {}
+    for m in data.get("schedule", []):
+        if m.get("matchupPeriodId") != matchup_period:
+            continue
+        for side in (m.get("home"), m.get("away")):
+            if side:
+                scores[side["teamId"]] = float(side.get("totalPoints") or 0.0)
+    return scores
 
 
 # ------------------------------------------------------------------------ Lakebase
@@ -351,10 +563,11 @@ def upsert_teams(conn, season: int, teams: list[dict]) -> None:
     with conn.cursor() as cur:
         cur.executemany(
             """
-            INSERT INTO matchupflow.teams (season, team_id, name, abbrev, updated_at)
-            VALUES (%(season)s, %(team_id)s, %(name)s, %(abbrev)s, now())
+            INSERT INTO matchupflow.teams (season, team_id, name, abbrev, owner, updated_at)
+            VALUES (%(season)s, %(team_id)s, %(name)s, %(abbrev)s, %(owner)s, now())
             ON CONFLICT (season, team_id)
-            DO UPDATE SET name = EXCLUDED.name, abbrev = EXCLUDED.abbrev, updated_at = now()
+            DO UPDATE SET name = EXCLUDED.name, abbrev = EXCLUDED.abbrev,
+                          owner = EXCLUDED.owner, updated_at = now()
             """,
             [{**t, "season": season} for t in teams],
         )
@@ -414,6 +627,63 @@ def insert_snapshots(conn, rows: list[TeamSnapshot], raw: dict) -> None:
         )
 
 
+def replace_groups(conn, season: int, matchup_period: int, groups: list[dict]) -> None:
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM matchupflow.groups WHERE season = %s AND matchup_period = %s",
+            (season, matchup_period),
+        )
+        cur.executemany(
+            """
+            INSERT INTO matchupflow.groups
+                (season, matchup_period, group_id, kind, label, sort_order, winners, team_id)
+            VALUES (%(season)s, %(matchup_period)s, %(group_id)s, %(kind)s, %(label)s,
+                    %(sort_order)s, %(winners)s, %(team_id)s)
+            """,
+            [{**g, "season": season, "matchup_period": matchup_period} for g in groups],
+        )
+
+
+def changed_players(conn, rows: list[PlayerSnapshot]) -> list[PlayerSnapshot]:
+    """Starters whose points, projection or lineup slot differ from their last stored row."""
+    if not rows:
+        return []
+    first = rows[0]
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT DISTINCT ON (team_id, player_id) team_id, player_id, points, projected, lineup_slot
+            FROM matchupflow.player_snapshots
+            WHERE season = %s AND matchup_period = %s
+            ORDER BY team_id, player_id, snapshot_ts DESC
+            """,
+            (first.season, first.matchup_period),
+        )
+        latest = {(r[0], r[1]): r[2:] for r in cur.fetchall()}
+
+    def norm(v):
+        return None if v is None else round(float(v), 2)
+
+    out = []
+    for r in rows:
+        prev = latest.get((r.team_id, r.player_id))
+        if prev is None or (norm(prev[0]), norm(prev[1]), prev[2]) != (
+            norm(r.points), norm(r.projected), r.lineup_slot
+        ):
+            out.append(r)
+    return out
+
+
+def insert_players(conn, rows: list[PlayerSnapshot]) -> None:
+    cols = list(asdict(rows[0]).keys())
+    with conn.cursor() as cur:
+        cur.executemany(
+            f"INSERT INTO matchupflow.player_snapshots ({', '.join(cols)}) "
+            f"VALUES ({', '.join('%(' + c + ')s' for c in cols)}) ON CONFLICT DO NOTHING",
+            [asdict(r) for r in rows],
+        )
+
+
 # ---------------------------------------------------------------------------- main
 
 
@@ -463,8 +733,23 @@ def run(args: argparse.Namespace) -> int:
 
     raw = espn.matchups(matchup_period, scoring_period)
     rows = parse_matchups(raw, season, matchup_period, scoring_period, games, now)
+    players = parse_players(raw, season, matchup_period, scoring_period, games, now)
     teams = parse_teams(status)
-    log.info("Week %s: %d team rows from %d matchups", scoring_period, len(rows), len(rows) // 2)
+    regular = status.get("settings", {}).get("scheduleSettings", {}).get("matchupPeriodCount", 99)
+
+    def prev_scores() -> dict[int, float]:
+        prev = matchup_period - 1
+        prev_sp = max(
+            status.get("settings", {}).get("scheduleSettings", {}).get("matchupPeriods", {})
+            .get(str(prev), [scoring_period - 1])
+        )
+        return period_scores(espn.matchups(prev, prev_sp), prev)
+
+    groups = build_groups(raw, matchup_period, regular, [t["team_id"] for t in teams], prev_scores)
+    log.info(
+        "Week %s: %d team rows, %d starters, %d groups",
+        scoring_period, len(rows), len(players), len({g["group_id"] for g in groups}),
+    )
 
     if args.dry_run:
         names = {t["team_id"]: t["name"] for t in teams}
@@ -473,22 +758,38 @@ def run(args: argparse.Namespace) -> int:
                 f"{r.matchup_id:>4} {r.home_away:<4} {names.get(r.team_id, r.team_id):<30} "
                 f"pts={r.points:>7} proj={r.projected_live!s:>7} pregame={r.projected_pregame!s:>7} "
                 f"wp={r.win_probability!s:>6} ytp={r.players_yet_to_play} ip={r.players_in_play} "
-                f"done={r.players_done}"
+                f"done={r.players_done} tier={r.tier}"
             )
+        for gid in dict.fromkeys(g["group_id"] for g in groups):
+            g = [x for x in groups if x["group_id"] == gid]
+            print(f"group {gid:<12} {g[0]['kind']:<8} {g[0]['label']!s:<40} "
+                  f"{[names.get(x['team_id'], x['team_id']) for x in g]}")
+        print(f"{len(players)} starters, e.g. {players[0] if players else None}")
         return 0
 
     with connect_lakebase(args.endpoint, args.database) as conn:
         ensure_schema(conn, args.app_role or None)
         upsert_teams(conn, season, teams)
+        replace_groups(conn, season, matchup_period, groups)
         changed = changed_matchups(conn, rows)
         new_rows = [r for r in rows if r.matchup_id in changed]
         if new_rows:
             insert_snapshots(conn, new_rows, raw)
+        new_players = changed_players(conn, players)
+        if new_players:
+            insert_players(conn, new_players)
         conn.commit()
-    log.info("Wrote %d team rows (%d matchups changed).", len(new_rows), len(changed))
+    log.info(
+        "Wrote %d team rows (%d matchups changed) and %d player rows.",
+        len(new_rows), len(changed), len(new_players),
+    )
     return 0
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    sys.exit(run(parse_args()))
+    # Databricks marks a task failed on any SystemExit, even exit code 0, so only exit
+    # explicitly when something went wrong.
+    code = run(parse_args())
+    if code:
+        sys.exit(code)

@@ -37,13 +37,41 @@ within its kickoff-to-4.5-hours window. Rows are written only when a matchup's n
 changed, and the raw ESPN response is kept in `raw_snapshots` (as `jsonb`) for those
 polls, so fields can be re-derived if ESPN changes its shape.
 
+It also stores every starter's points (`player_snapshots`), which the app uses to mark
+big swings such as "Gibbs +7.4", and how the week is played (`groups`):
+
+| Week | Format |
+|---|---|
+| 1 | All-play: top half of scores win |
+| 2 to 15 | ESPN's head-to-head matchups |
+| Playoff round 1 | Two semifinals; the other 8 teams play all-play and the top 4 advance |
+| Playoff round 2 | Championship, 3rd place game, and a 4-team all-play consolation final |
+
+ESPN still pairs the consolation teams, so the job ignores those pairings and picks the
+4 finalists from the previous week's scores. The rules live in `build_groups()` in
+`job/poll_espn.py`.
+
 ESPN keeps no history of how projections moved during a week, so trend lines start
-when polling starts.
+when polling starts, and a stretch the job missed shows as a straight segment.
+
+## The app
+
+- **Championship week** opens on the title game, then the 3rd place game, then the
+  consolation final.
+- **Other weeks** open on your matchup (pick your team once; it is saved in the URL as
+  `?team=<id>`, so bookmark that), with the rest of the league as small tiles.
+- **Matchup cards** lead with points, projection, win probability and what the trailing
+  team needs ("trails by 7.8 with 2 players left").
+- **Charts** draw ESPN's live projection as the main line and points scored as a thin
+  line, on one points scale for the whole week, with dots on big player swings.
+- **All-play groups** show one projection line per team, the leader or cut line, and a
+  standings table with each team's gap.
 
 ## First-time setup
 
 You need the Databricks CLI (v1.0 or later) logged in to the workspace:
-`databricks auth login --host https://dbc-33e4d251-df4c.cloud.databricks.com`.
+`databricks auth login --host https://dbc-33e4d251-df4c.cloud.databricks.com --profile fantasyfb`,
+then `export DATABRICKS_CONFIG_PROFILE=fantasyfb`.
 
 1. **Create the league group** (the app is shared with it). Put the owners' emails in
    a file, one per line, or start with just yours:
@@ -87,6 +115,11 @@ Owners need to be users in the workspace and members of `matchupflow-league`.
 their email. They need no other permissions. To keep them out of notebooks and SQL,
 remove the "Workspace access" and "Databricks SQL access" entitlements from them in
 Settings > Identity and access.
+
+## Updating
+
+After pulling new code: `databricks bundle deploy`, then `databricks bundle run dashboard`
+to restart the app on it. The job adds any new tables and columns on its next run.
 
 ## Day to day
 

@@ -59,8 +59,8 @@ def workspace_client(profile: str | None, host: str) -> WorkspaceClient:
     if not profile:
         sys.exit(
             f"No Databricks CLI profile for {host}. Run:\n"
-            f"  databricks auth login --host {host} --profile matchupflow\n"
-            "then rerun with --profile matchupflow."
+            f"  databricks auth login --host {host} --profile fantasyfb\n"
+            "then rerun with --profile fantasyfb."
         )
     w = WorkspaceClient(profile=profile)
     if w.config.host.rstrip("/").lower() != host.rstrip("/").lower():

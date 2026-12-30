@@ -16,6 +16,7 @@ ESPN fantasy API ──► poll_espn job (serverless, every 5 min while games ar
 | Piece | Where |
 |---|---|
 | Polling job | `job/poll_espn.py`, job `matchupflow-poll-espn` |
+| Daily planner | `job/plan_polling.py`, job `matchupflow-plan-polling` |
 | Database | Lakebase Autoscaling project `matchupflow`, branch `production`, database `databricks_postgres`, schema `matchupflow` |
 | App | `app/`, Databricks App `matchupflow` |
 | Everything above | `databricks.yml` (one Asset Bundle) |
@@ -102,6 +103,7 @@ then `export DATABRICKS_CONFIG_PROFILE=fantasyfb`.
    ```bash
    databricks bundle run dashboard          # starts the app and prints its URL
    databricks bundle run poll_espn          # creates the tables and grants the app read access
+   databricks bundle run plan_polling       # sets today's polling hours, stores the NFL schedule
    ```
 
    The first job run creates the `matchupflow` schema and grants the app's service
@@ -121,12 +123,20 @@ Settings > Identity and access.
 After pulling new code: `databricks bundle deploy`, then `databricks bundle run dashboard`
 to restart the app on it. The job adds any new tables and columns on its next run.
 
+Deploying resets the polling job to its all-day schedule. Run
+`databricks bundle run plan_polling` afterwards, or let the next morning's run narrow it.
+
 ## Day to day
 
 - **Cookies expired** (the job fails with "ESPN returned 401"): sign in to ESPN in a
   browser, then rerun `scripts/setup_secrets.sh`.
-- **Offseason**: `databricks bundle deploy --var poll_pause_status=PAUSED`.
-- **Different cadence**: override `poll_cron` (Quartz syntax, US Eastern).
+- **Offseason**: `databricks bundle deploy --var poll_pause_status=PAUSED` stops both jobs.
+- **When it polls**: `plan_polling` runs at 6am and 8am Eastern. It limits polling to the
+  hours when that day's NFL games can be live and pauses it on days without games. If it
+  can't read the NFL schedule, it polls all day. `python job/plan_polling.py --dry-run
+  --date 2026-12-31` prints the plan for a day.
+- **Different cadence**: override `poll_cron`, the all-day schedule (Quartz syntax, US
+  Pacific). The 5-minute interval on game days is set in `cron_for()` in `plan_polling.py`.
 - **Cost**: each idle poll is a few seconds of serverless compute and Lakebase scales to
   zero after 5 idle minutes. Check `system.billing.usage` after the first game day.
 

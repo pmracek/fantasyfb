@@ -1,0 +1,211 @@
+"""Set today's polling hours from the NFL schedule.
+
+Runs as a small Databricks job early each morning. It reads the season's kickoff times
+from ESPN and updates the schedule of the polling job:
+  - Games today: poll every 5 minutes, only in the hours when a game can be live.
+  - No games today: pause the polling job.
+  - Schedule unavailable, or a kickoff time still to be announced: poll all day, so a
+    problem here costs a few idle runs instead of a missed game.
+
+It also stores the season's kickoff times in matchupflow.nfl_games, which the app uses to
+draw the whole week on its charts before the games are played.
+
+Hours are in Pacific time because no NFL game window crosses midnight there, so one cron
+expression always covers a whole game day.
+
+    python plan_polling.py --dry-run --date 2026-12-31
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import time
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+import requests
+
+log = logging.getLogger("matchupflow.plan")
+
+SCHEDULE_URL = "https://lm-api-reads.fantasy.espn.com/apis/v3/games/ffl/seasons/{season}"
+PT = ZoneInfo("America/Los_Angeles")
+
+# Same window poll_espn.py treats as live.
+PREGAME_LEAD = timedelta(minutes=10)
+GAME_WINDOW = timedelta(hours=4, minutes=30)
+
+
+def fetch_games(season: int, attempts: int = 3) -> list[dict]:
+    """Every NFL game of the season, once each. The schedule needs no ESPN login."""
+    for attempt in range(1, attempts + 1):
+        try:
+            r = requests.get(
+                SCHEDULE_URL.format(season=season), params={"view": "proTeamSchedules_wl"}, timeout=30
+            )
+            r.raise_for_status()
+            games = {
+                g["id"]: g
+                for team in r.json()["settings"]["proTeams"]
+                for week in (team.get("proGamesByScoringPeriod") or {}).values()
+                for g in week
+            }
+            if not games:
+                raise ValueError("ESPN returned a schedule with no games")
+            return list(games.values())
+        except (requests.RequestException, ValueError, KeyError) as e:
+            if attempt == attempts:
+                raise
+            log.warning("Could not read the NFL schedule (%s); retrying", e)
+            time.sleep(5 * attempt)
+    raise AssertionError("unreachable")
+
+
+def polling_hours(games: list[dict], day: date) -> list[int] | None:
+    """Pacific hours of `day` in which a game can be live. None: a kickoff is still TBD."""
+    hours: set[int] = set()
+    for g in games:
+        start = datetime.fromtimestamp(g["date"] / 1000, tz=timezone.utc)
+        if g.get("startTimeTBD"):
+            # Placeholder times sit in the small hours, so allow for either date.
+            if abs((start.astimezone(PT).date() - day).days) <= 1:
+                return None
+            continue
+        t = (start - PREGAME_LEAD).astimezone(PT).replace(minute=0, second=0, microsecond=0)
+        end = (start + GAME_WINDOW).astimezone(PT)
+        while t <= end:
+            if t.date() == day:
+                hours.add(t.hour)
+            t += timedelta(hours=1)
+    return sorted(hours)
+
+
+def cron_for(hours: list[int]) -> str:
+    """Every 5 minutes in the given hours, e.g. [17, 18, 19] -> '0 0/5 17-19 ? * *'."""
+    spans: list[list[int]] = []
+    for h in hours:
+        if spans and h == spans[-1][1] + 1:
+            spans[-1][1] = h
+        else:
+            spans.append([h, h])
+    text = ",".join(str(a) if a == b else f"{a}-{b}" for a, b in spans)
+    return f"0 0/5 {text} ? * *"
+
+
+def plan(games: list[dict] | None, day: date, fallback_cron: str) -> tuple[str, bool]:
+    """(cron, paused) for the polling job on `day`."""
+    hours = None if games is None else polling_hours(games, day)
+    if hours is None:
+        return fallback_cron, False
+    if not hours:
+        return fallback_cron, True
+    return cron_for(hours), False
+
+
+def apply(job_id: int, cron: str, paused: bool) -> None:
+    from databricks.sdk import WorkspaceClient
+    from databricks.sdk.service.jobs import CronSchedule, JobSettings, PauseStatus
+
+    WorkspaceClient().jobs.update(
+        job_id=job_id,
+        new_settings=JobSettings(
+            schedule=CronSchedule(
+                quartz_cron_expression=cron,
+                timezone_id=PT.key,
+                pause_status=PauseStatus.PAUSED if paused else PauseStatus.UNPAUSED,
+            )
+        ),
+    )
+
+
+GAMES_SQL = """
+CREATE SCHEMA IF NOT EXISTS matchupflow;
+
+CREATE TABLE IF NOT EXISTS matchupflow.nfl_games (
+    season          integer     NOT NULL,
+    game_id         bigint      NOT NULL,
+    scoring_period  integer     NOT NULL,
+    kickoff         timestamptz NOT NULL,
+    time_tbd        boolean     NOT NULL DEFAULT false,
+    updated_at      timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (season, game_id)
+);
+"""
+
+
+def store_games(games: list[dict], season: int, endpoint: str, database: str, app_role: str) -> None:
+    """Save the season's kickoff times, following any games the NFL has moved."""
+    import psycopg
+    from databricks.sdk import WorkspaceClient
+    from psycopg import sql
+
+    w = WorkspaceClient()
+    with psycopg.connect(
+        host=w.postgres.get_endpoint(name=endpoint).status.hosts.host,
+        dbname=database,
+        user=w.current_user.me().user_name,
+        password=w.postgres.generate_database_credential(endpoint=endpoint).token,
+        sslmode="require",
+    ) as conn, conn.cursor() as cur:
+        cur.execute(GAMES_SQL)
+        cur.executemany(
+            """
+            INSERT INTO matchupflow.nfl_games (season, game_id, scoring_period, kickoff, time_tbd)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (season, game_id) DO UPDATE
+            SET scoring_period = EXCLUDED.scoring_period, kickoff = EXCLUDED.kickoff,
+                time_tbd = EXCLUDED.time_tbd, updated_at = now()
+            """,
+            [
+                (
+                    season,
+                    g["id"],
+                    g["scoringPeriodId"],
+                    datetime.fromtimestamp(g["date"] / 1000, tz=timezone.utc),
+                    bool(g.get("startTimeTBD")),
+                )
+                for g in games
+            ],
+        )
+        cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (app_role,))
+        if cur.fetchone():
+            role = sql.Identifier(app_role)
+            cur.execute(sql.SQL("GRANT USAGE ON SCHEMA matchupflow TO {}").format(role))
+            cur.execute(sql.SQL("GRANT SELECT ON matchupflow.nfl_games TO {}").format(role))
+    log.info("Stored %d kickoff times.", len(games))
+
+
+def main(argv=None) -> None:
+    p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    p.add_argument("--poll-job-id", type=int, default=0)
+    p.add_argument("--fallback-cron", default="0 0/5 6-21 ? * *", help="All-day schedule, Pacific time")
+    p.add_argument("--endpoint", default="projects/matchupflow/branches/production/endpoints/primary")
+    p.add_argument("--database", default="databricks_postgres")
+    p.add_argument("--app-role", default="", help="Postgres role of the app's service principal")
+    p.add_argument("--date", type=date.fromisoformat, help="Plan this day instead of today")
+    p.add_argument("--dry-run", action="store_true", help="Print the plan without applying it")
+    args = p.parse_args(argv)
+    if not args.dry_run and not args.poll_job_id:
+        p.error("--poll-job-id is required unless --dry-run is set")
+
+    day = args.date or datetime.now(PT).date()
+    # The NFL season runs Sep-Feb, so January and February belong to last year's season.
+    season = day.year if day.month >= 3 else day.year - 1
+    try:
+        games = fetch_games(season)
+    except Exception as e:
+        log.warning("NFL schedule unavailable (%s); polling all day to be safe", e)
+        games = None
+
+    cron, paused = plan(games, day, args.fallback_cron)
+    log.info("%s: %s", day, "no games, polling paused" if paused else f"polling on '{cron}' ({PT.key})")
+    if not args.dry_run:
+        # Schedule first: a database problem must not cost us the day's polling.
+        apply(args.poll_job_id, cron, paused)
+        if games:
+            store_games(games, season, args.endpoint, args.database, args.app_role)
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    main()

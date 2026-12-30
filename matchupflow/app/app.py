@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -11,12 +10,9 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from db import query
+from week_axis import WeekAxis, week_axis
 
 ET = ZoneInfo("America/New_York")
-# Gaps longer than this between snapshots are dead time between game windows.
-GAP = timedelta(minutes=45)
-# How much horizontal room a collapsed gap takes, in minutes of "game time".
-GAP_WIDTH_MIN = 20
 # A starter gaining (or losing) at least this much between polls is a swing worth a callout.
 SWING_UP = 4.0
 SWING_DOWN = -2.0
@@ -130,6 +126,25 @@ def load_players(season: int, matchup_period: int) -> pd.DataFrame:
     return df
 
 
+@st.cache_data(ttl=300)
+def load_kickoffs(season: int, matchup_period: int) -> list:
+    """Kickoff times of every NFL game in the week, played or not."""
+    try:
+        df = query(
+            """
+            SELECT DISTINCT kickoff FROM matchupflow.nfl_games
+            WHERE season = %s AND NOT time_tbd AND scoring_period IN (
+                SELECT scoring_period FROM matchupflow.team_snapshots
+                WHERE season = %s AND matchup_period = %s
+            )
+            """,
+            (season, season, matchup_period),
+        )
+    except Exception:  # table not created yet: the axis falls back to the snapshots
+        return []
+    return df["kickoff"].tolist()
+
+
 def carry_forward(df: pd.DataFrame) -> pd.DataFrame:
     """The job only writes a matchup when its numbers change, so extend each team's
     last value to the newest snapshot. Lines then run to the same point in time."""
@@ -186,46 +201,6 @@ def week_groups(groups: pd.DataFrame, df: pd.DataFrame) -> list[Group]:
         Group(f"m{mid}", "h2h", None, None, m.sort_values("home_away", ascending=False)["team_id"].unique().tolist())
         for mid, m in df.groupby("matchup_id", sort=True)
     ]
-
-
-# ------------------------------------------------------------------------ x-axis
-
-
-def slot_label(ts: pd.Timestamp) -> str:
-    """Short game-window label that fits under a phone-width chart, e.g. 'Sun 1p'."""
-    hour = ts.strftime("%-I") + ("a" if ts.hour < 12 else "p")
-    return f"{ts.strftime('%a')} {hour}"
-
-
-def game_time_axis(times: pd.Series) -> tuple[dict, list[float], list[str]]:
-    """Map each snapshot time to minutes of game time, collapsing dead time."""
-    uniq = sorted(pd.Series(times).unique())
-    xmap, ticks, labels = {}, [], []
-    x, prev = 0.0, None
-    for ts in uniq:
-        ts = pd.Timestamp(ts)
-        if prev is None or ts - prev > GAP:
-            x = x + GAP_WIDTH_MIN if prev is not None else 0.0
-            label = slot_label(ts)
-            # One label per game window; a lone pregame snapshot just before it gets none.
-            if ticks and x - ticks[-1] < 60:
-                ticks[-1], labels[-1] = x, label
-            else:
-                ticks.append(x)
-                labels.append(label)
-        else:
-            x += (ts - prev).total_seconds() / 60
-        xmap[ts] = x
-        prev = ts
-    return xmap, ticks, labels
-
-
-def x_of(xmap: dict, ts) -> float | None:
-    ts = pd.Timestamp(ts)
-    if ts in xmap:
-        return xmap[ts]
-    earlier = [k for k in xmap if k <= ts]
-    return xmap[max(earlier)] if earlier else None
 
 
 # ----------------------------------------------------------------- text helpers
@@ -285,18 +260,22 @@ def st_escape(s) -> str:
 # ------------------------------------------------------------------------ charts
 
 
-def base_layout(fig: go.Figure, height: int, ticks, labels, y_range, right_margin: int, small: bool):
+def base_layout(fig: go.Figure, height: int, axis: WeekAxis, y_range, right_margin: int, small: bool):
     fig.update_layout(
         height=height, margin=dict(l=8, r=right_margin, t=8, b=8), hovermode="x unified",
         showlegend=False, font=dict(size=11 if small else 12),
     )
-    fig.update_xaxes(tickvals=ticks, ticktext=labels, showgrid=False, zeroline=False, tickangle=0)
+    ticks, labels = axis.ticks(small)
+    # The range is fixed, so the chart fills in from left to right as the week goes on.
+    fig.update_xaxes(range=[-axis.width * 0.01, axis.width * 1.01], tickvals=ticks, ticktext=labels,
+                     showgrid=True, gridcolor="rgba(128,128,128,0.15)", zeroline=False, tickangle=0,
+                     fixedrange=True)
     fig.update_yaxes(range=y_range, gridcolor="rgba(128,128,128,0.15)", zeroline=False,
                      title_text=None if small else "Points")
     return fig
 
 
-def add_swings(fig, swings: pd.DataFrame, team_df: pd.DataFrame, xmap, color, limit: int, small: bool,
+def add_swings(fig, swings: pd.DataFrame, team_df: pd.DataFrame, axis: WeekAxis, color, limit: int, small: bool,
                shown: list):
     """Mark the biggest swings on the team's projection line.
 
@@ -305,18 +284,17 @@ def add_swings(fig, swings: pd.DataFrame, team_df: pd.DataFrame, xmap, color, li
         return
     s = swings.reindex(swings["delta"].abs().sort_values(ascending=False).index).head(limit)
     td = team_df.set_index("snapshot_ts")["projected_live"].sort_index()
-    span = max(xmap.values()) - min(xmap.values()) if xmap else 1
     xs, ys, texts, positions = [], [], [], []
     for r in s.itertuples():
-        x = x_of(xmap, r.snapshot_ts)
+        x = axis[r.snapshot_ts]
         prior = td[td.index <= r.snapshot_ts]
-        if x is None or prior.empty:
+        if prior.empty:
             continue
         xs.append(x)
         ys.append(float(prior.iloc[-1]))
         texts.append(r.label)
         # Label only swings with room around them; the rest keep their dot and hover text.
-        room = all(abs(x - sx) > span * 0.09 for sx in shown)
+        room = all(abs(x - sx) > axis.width * 0.09 for sx in shown)
         positions.append("top center" if len(shown) % 2 == 0 else "bottom center")
         if room and not small:
             shown.append(x)
@@ -333,16 +311,18 @@ def add_swings(fig, swings: pd.DataFrame, team_df: pd.DataFrame, xmap, color, li
     )
 
 
-def h2h_chart(df, team_ids, colors, xmap, ticks, labels, y_range, swings, size: str):
+def h2h_chart(df, team_ids, colors, axis, y_range, swings, size: str):
     small = size == "small"
     fig = go.Figure()
     shown: list = []
+    latest = latest_rows(df, team_ids)["projected_live"]
+    trailing = latest.index[-1] if latest.iloc[-1] <= latest.iloc[0] else latest.index[0]
     for team_id, color in zip(team_ids, colors):
         t = df[df["team_id"] == team_id].sort_values("snapshot_ts")
         if t.empty:
             continue
         name = t["team_name"].iloc[0]
-        x = [xmap[pd.Timestamp(ts)] for ts in t["snapshot_ts"]]
+        x = [axis[ts] for ts in t["snapshot_ts"]]
         when = t["snapshot_ts"].dt.strftime("%a %-I:%M %p")
         # Actual points: lighter, thinner. Projection: the main line.
         fig.add_trace(go.Scatter(
@@ -357,19 +337,22 @@ def h2h_chart(df, team_ids, colors, xmap, ticks, labels, y_range, swings, size: 
             customdata=when,
             hovertemplate="%{customdata}<br>Projected %{y:.1f}<extra>" + st_escape(name) + "</extra>",
         ))
-        add_swings(fig, swings[swings["team_id"] == team_id], t, xmap, color,
+        add_swings(fig, swings[swings["team_id"] == team_id], t, axis, color,
                    limit=2 if small else 4, small=small, shown=shown)
         if not small:
             fig.add_annotation(
                 x=x[-1], y=t["projected_live"].iloc[-1], text=f"{st_escape(name)} {t['projected_live'].iloc[-1]:.1f}",
-                showarrow=False, xanchor="right", yanchor="bottom", yshift=6, font=dict(size=12),
+                showarrow=False, xanchor="left" if x[-1] < axis.width / 2 else "right",
+                # Trailing team's label goes below its line, so close projections stay readable.
+                yanchor="top" if team_id == trailing else "bottom",
+                yshift=-6 if team_id == trailing else 6, font=dict(size=12),
                 bgcolor="rgba(128,128,128,0.08)",
             )
     height = {"large": 430, "medium": 340, "small": 220}[size]
-    return base_layout(fig, height, ticks, labels, y_range, 12, small)
+    return base_layout(fig, height, axis, y_range, 12, small)
 
 
-def allplay_chart(df, team_ids, color_of, xmap, ticks, labels, swings, winners, muted):
+def allplay_chart(df, team_ids, color_of, axis, swings, winners, muted):
     fig = go.Figure()
     shown: list = []
     last = latest_rows(df, team_ids).sort_values("projected_live", ascending=False)
@@ -383,7 +366,7 @@ def allplay_chart(df, team_ids, color_of, xmap, ticks, labels, swings, winners, 
         kth = cut.apply(lambda r: r.dropna().sort_values(ascending=False).iloc[min(winners, len(r.dropna())) - 1]
                         if r.notna().any() else None, axis=1)
         fig.add_trace(go.Scatter(
-            x=[xmap[pd.Timestamp(ts)] for ts in kth.index], y=kth.values, mode="lines",
+            x=[axis[ts] for ts in kth.index], y=kth.values, mode="lines",
             line=dict(color=muted, width=1.5, dash="dot"),
             name="Leader" if winners == 1 else f"Cut ({winners}th)",
             hovertemplate=("Leader" if winners == 1 else f"Cut line ({winners}th)") + " %{y:.1f}<extra></extra>",
@@ -394,24 +377,25 @@ def allplay_chart(df, team_ids, color_of, xmap, ticks, labels, swings, winners, 
             continue
         name = t["team_name"].iloc[0]
         color = color_of(team_id)
-        x = [xmap[pd.Timestamp(ts)] for ts in t["snapshot_ts"]]
+        x = [axis[ts] for ts in t["snapshot_ts"]]
         fig.add_trace(go.Scatter(
             x=x, y=t["projected_live"], mode="lines+markers", name=name,
             line=dict(color=color, width=2.5),
             marker=dict(color=color, size=[0] * (len(t) - 1) + [9]),
             hovertemplate="Projected %{y:.1f}<extra>" + st_escape(name) + "</extra>",
         ))
-        add_swings(fig, swings[swings["team_id"] == team_id], t, xmap, color, limit=3, small=False,
+        add_swings(fig, swings[swings["team_id"] == team_id], t, axis, color, limit=3, small=False,
                    shown=shown)
         fig.add_annotation(
             x=x[-1], y=t["projected_live"].iloc[-1],
             text=f"{st_escape(name)} {t['projected_live'].iloc[-1]:.1f}",
-            showarrow=False, xanchor="right", yanchor="bottom", yshift=6, font=dict(size=12),
+            showarrow=False, xanchor="left" if x[-1] < axis.width / 2 else "right",
+            yanchor="bottom", yshift=6, font=dict(size=12),
             bgcolor="rgba(128,128,128,0.08)",
         )
     ys = df[df["team_id"].isin(team_ids)]["projected_live"]
     pad = max(3.0, (ys.max() - ys.min()) * 0.08)
-    return base_layout(fig, 460, ticks, labels, [ys.min() - pad, ys.max() + pad * 2], 12, False), last
+    return base_layout(fig, 460, axis, [ys.min() - pad, ys.max() + pad * 2], 12, False), last
 
 
 # -------------------------------------------------------------------- renderers
@@ -435,7 +419,7 @@ def render_h2h(g: Group, df, ctx, size: str):
     st.markdown(f"<div class='mf-need'>{md_bold(what_they_need(row_tuple(a), row_tuple(b)))}</div>",
                 unsafe_allow_html=True)
     st.plotly_chart(
-        h2h_chart(df, team_ids, colors, ctx["xmap"], ctx["ticks"], ctx["labels"], ctx["y_range"],
+        h2h_chart(df, team_ids, colors, ctx["axis"], ctx["y_range"],
                   ctx["swings"], size),
         width="stretch", key=f"h2h-{g.group_id}-{size}",
         config={"displayModeBar": False},
@@ -463,7 +447,7 @@ def render_allplay(g: Group, df, ctx):
     else:  # too many teams for distinct colors: highlight yours
         color_of = lambda t: pal[0] if t == ctx["my_team"] else muted  # noqa: E731
     st.markdown(f"<div class='mf-label'>{st_escape(g.label or 'All-play')}</div>", unsafe_allow_html=True)
-    fig, last = allplay_chart(df, team_ids, color_of, ctx["xmap"], ctx["ticks"], ctx["labels"],
+    fig, last = allplay_chart(df, team_ids, color_of, ctx["axis"],
                               ctx["swings"], g.winners, muted)
     st.plotly_chart(fig, width="stretch", key=f"ap-{g.group_id}", config={"displayModeBar": False})
     k = g.winners or 0
@@ -550,14 +534,14 @@ def render_week(season: int, week: int, my_team: int | None) -> None:
     df = carry_forward(raw)
     groups = week_groups(load_groups(season, week), df)
     theme = "dark" if st.context.theme.type == "dark" else "light"
-    xmap, ticks, labels = game_time_axis(df["snapshot_ts"])
+    axis = week_axis(load_kickoffs(season, week), df["snapshot_ts"])
     # One points scale for every head-to-head chart, so a 3-point gap never looks like 30.
     h2h_ids = [t for g in groups if g.kind == "h2h" for t in g.team_ids]
     h2h_df = df[df["team_id"].isin(h2h_ids)]
     top = max(h2h_df["projected_live"].max(), h2h_df["points"].max()) if not h2h_df.empty else 100
     ctx = {
-        "palette": PALETTE[theme], "muted": MUTED[theme], "xmap": xmap, "ticks": ticks,
-        "labels": labels, "y_range": [0, top * 1.08], "swings": find_swings(load_players(season, week)),
+        "palette": PALETTE[theme], "muted": MUTED[theme], "axis": axis,
+        "y_range": [0, top * 1.08], "swings": find_swings(load_players(season, week)),
         "my_team": my_team,
     }
     last = df["snapshot_ts"].max()

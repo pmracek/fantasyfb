@@ -13,12 +13,12 @@ variables:
     default: matchupflow-league
   poll_cron:
     description: >
-      When the polling job runs (Quartz cron, US Eastern). Every 5 minutes, 9am to
-      1am, Thursday through Monday night. Each run exits in seconds unless an NFL
-      game is live.
-    default: "0 0/5 0,9-23 ? * TUE,THU,FRI,SAT,SUN,MON"
+      All-day polling schedule (Quartz cron, US Pacific): every 5 minutes, 9am to 1am
+      Eastern. The plan_polling job narrows it each morning to the hours with NFL games
+      and falls back to it when the NFL schedule can't be read.
+    default: "0 0/5 6-21 ? * *"
   poll_pause_status:
-    description: Set to PAUSED in the offseason
+    description: Set to PAUSED to switch off polling and the daily planner, e.g. in the offseason
     default: UNPAUSED
 
 targets:
@@ -70,7 +70,8 @@ resources:
       timeout_seconds: 600
       schedule:
         quartz_cron_expression: ${var.poll_cron}
-        timezone_id: America/New_York
+        # Pacific, because no NFL game window crosses midnight there.
+        timezone_id: America/Los_Angeles
         pause_status: ${var.poll_pause_status}
       tasks:
         - task_key: poll
@@ -82,6 +83,44 @@ resources:
               - ${var.league_id}
               - --secret-scope
               - ${var.secret_scope}
+              - --endpoint
+              - ${resources.postgres_projects.lakebase.name}/branches/production/endpoints/primary
+              - --app-role
+              - ${resources.apps.dashboard.service_principal_client_id}
+      environments:
+        - environment_key: default
+          spec:
+            environment_version: "4"
+            dependencies:
+              - databricks-sdk>=0.81.0
+              - psycopg[binary]>=3.2
+              - requests>=2.31
+
+    plan_polling:
+      name: matchupflow-plan-polling
+      description: Each morning, set the polling job's hours from the day's NFL kickoff times, and store them for the app
+      max_concurrent_runs: 1
+      timeout_seconds: 600
+      schedule:
+        # 6am and 8am Eastern. The second run is a backup and catches late changes.
+        quartz_cron_expression: "0 0 6,8 ? * *"
+        timezone_id: America/New_York
+        pause_status: ${var.poll_pause_status}
+      email_notifications:
+        on_failure:
+          - ${workspace.current_user.userName}
+      tasks:
+        - task_key: plan
+          environment_key: default
+          max_retries: 2
+          min_retry_interval_millis: 60000
+          spark_python_task:
+            python_file: ./job/plan_polling.py
+            parameters:
+              - --poll-job-id
+              - ${resources.jobs.poll_espn.id}
+              - --fallback-cron
+              - ${var.poll_cron}
               - --endpoint
               - ${resources.postgres_projects.lakebase.name}/branches/production/endpoints/primary
               - --app-role

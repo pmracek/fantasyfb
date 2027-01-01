@@ -1,0 +1,9 @@
+command:
+  - streamlit
+  - run
+  - app.py
+env:
+  - name: LAKEBASE_ENDPOINT
+    value: projects/matchupflow/branches/production/endpoints/primary
+  - name: STREAMLIT_BROWSER_GATHER_USAGE_STATS
+    value: "false"

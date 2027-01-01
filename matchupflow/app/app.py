@@ -264,6 +264,8 @@ def base_layout(fig: go.Figure, height: int, axis: WeekAxis, y_range, right_marg
     fig.update_layout(
         height=height, margin=dict(l=8, r=right_margin, t=8, b=8), hovermode="x unified",
         showlegend=False, font=dict(size=11 if small else 12),
+        # No drag-to-zoom: on a phone it swallows the swipe that should scroll the page.
+        dragmode=False,
     )
     ticks, labels = axis.ticks(small)
     # The range is fixed, so the chart fills in from left to right as the week goes on.
@@ -271,7 +273,7 @@ def base_layout(fig: go.Figure, height: int, axis: WeekAxis, y_range, right_marg
                      showgrid=True, gridcolor="rgba(128,128,128,0.15)", zeroline=False, tickangle=0,
                      fixedrange=True)
     fig.update_yaxes(range=y_range, gridcolor="rgba(128,128,128,0.15)", zeroline=False,
-                     title_text=None if small else "Points")
+                     title_text=None if small else "Points", fixedrange=True)
     return fig
 
 

@@ -146,6 +146,10 @@ CREATE TABLE IF NOT EXISTS matchupflow.nfl_games (
     updated_at      timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (season, game_id)
 );
+
+-- Who plays, so the app can tell which game window each starter is in.
+ALTER TABLE matchupflow.nfl_games ADD COLUMN IF NOT EXISTS home_team_id integer;
+ALTER TABLE matchupflow.nfl_games ADD COLUMN IF NOT EXISTS away_team_id integer;
 """
 
 
@@ -166,11 +170,13 @@ def store_games(games: list[dict], season: int, endpoint: str, database: str, ap
         cur.execute(GAMES_SQL)
         cur.executemany(
             """
-            INSERT INTO matchupflow.nfl_games (season, game_id, scoring_period, kickoff, time_tbd)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO matchupflow.nfl_games (season, game_id, scoring_period, kickoff, time_tbd,
+                                               home_team_id, away_team_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (season, game_id) DO UPDATE
             SET scoring_period = EXCLUDED.scoring_period, kickoff = EXCLUDED.kickoff,
-                time_tbd = EXCLUDED.time_tbd, updated_at = now()
+                time_tbd = EXCLUDED.time_tbd, home_team_id = EXCLUDED.home_team_id,
+                away_team_id = EXCLUDED.away_team_id, updated_at = now()
             """,
             [
                 (
@@ -179,6 +185,8 @@ def store_games(games: list[dict], season: int, endpoint: str, database: str, ap
                     g["scoringPeriodId"],
                     datetime.fromtimestamp(g["date"] / 1000, tz=timezone.utc),
                     bool(g.get("startTimeTBD")),
+                    g.get("homeProTeamId"),
+                    g.get("awayProTeamId"),
                 )
                 for g in games
             ],

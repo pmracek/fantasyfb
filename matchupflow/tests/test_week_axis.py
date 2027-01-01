@@ -44,3 +44,10 @@ def test_without_a_schedule_the_snapshots_set_the_axis():
     axis = week_axis([], snaps)
     assert axis.ticks(False)[1] == ["TNF", "Sun<br>1pm"]
     assert axis[snaps[1]] == 5
+
+
+def test_kickoffs_map_to_their_window():
+    axis = week_axis(WEEK16, [])
+    names = [axis.ticks(False)[1][axis.window_of(k)] for k in WEEK16]
+    assert names[0] == "TNF" and names[-1] == "MNF"
+    assert names[7] == names[8] == "Sun<br>4pm"  # 4:05 and 4:25 share a window

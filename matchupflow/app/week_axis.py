@@ -53,6 +53,11 @@ class WeekAxis:
             x = x0 + minutes(min(ts, end) - start)
         return x
 
+    def window_of(self, kick) -> int:
+        """Index of the game window a kickoff belongs to."""
+        kick = pd.Timestamp(kick)
+        return max(sum(w <= kick for w in self.windows) - 1, 0)
+
     @property
     def width(self) -> float:
         start, end, x0 = self.blocks[-1]

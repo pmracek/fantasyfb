@@ -65,6 +65,9 @@ when polling starts, and a stretch the job missed shows as a straight segment.
   team needs ("trails by 7.8 with 2 players left").
 - **Charts** draw ESPN's live projection as the main line and points scored as a thin
   line, on one points scale for the whole week, with dots on big player swings.
+- **Names above each head-to-head chart** are both teams' starters, lined up with the
+  game window they play in (listed by window on phones). They come from the newest stored
+  ESPN response and the matchups `plan_polling` saves in `nfl_games`.
 - **All-play groups** show one projection line per team, the leader or cut line, and a
   standings table with each team's gap.
 

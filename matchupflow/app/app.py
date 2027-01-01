@@ -10,7 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from db import query
-from week_axis import WeekAxis, week_axis
+from week_axis import WeekAxis, week_axis, window_label
 
 ET = ZoneInfo("America/New_York")
 # A starter gaining (or losing) at least this much between polls is a swing worth a callout.
@@ -40,6 +40,24 @@ st.markdown(
       .mf-need { font-size: .9rem; margin-top: .25rem; }
       .mf-swatch { display: inline-block; width: .7em; height: .7em; border-radius: 2px;
                    margin-right: .35em; vertical-align: baseline; }
+      /* Who plays when: names hang from each game window's line, above the chart.
+         The side margins match the chart's, so the columns line up with its grid lines. */
+      .mf-lane-box { container-type: inline-size; }
+      .mf-lane { display: grid; margin: .25rem 12px 0 56px; font-size: .72rem; line-height: 1.3; }
+      .mf-win { position: relative; padding: 0 4px 0 5px; }
+      .mf-win::before { content: ""; position: absolute; left: 0; top: 0; bottom: -2.25rem;
+                        border-left: 1px solid rgba(128,128,128,.15); }
+      .mf-win .when { display: none; }
+      .mf-win .who { opacity: .7; }
+      .mf-win .who span { white-space: nowrap; }
+      /* Phones: the windows are too narrow for names, so list them by window instead. */
+      @container (max-width: 700px) {
+        .mf-lane { display: block; margin: .25rem 0 0 0; }
+        .mf-win { display: grid; grid-template-columns: 4.2rem 1fr; padding: 1px 0; }
+        .mf-win::before { display: none; }
+        .mf-win .when { display: block; opacity: .6; grid-row: span 2; }
+        .mf-win .who { grid-column: 2; }
+      }
     </style>
     """,
     unsafe_allow_html=True,
@@ -143,6 +161,40 @@ def load_kickoffs(season: int, matchup_period: int) -> list:
     except Exception:  # table not created yet: the axis falls back to the snapshots
         return []
     return df["kickoff"].tolist()
+
+
+@st.cache_data(ttl=60)
+def load_lineups(season: int, matchup_period: int) -> pd.DataFrame:
+    """Each team's current starters with their kickoff, from the newest ESPN response."""
+    try:
+        return query(
+            """
+            WITH latest AS (
+                SELECT scoring_period, payload FROM matchupflow.raw_snapshots
+                WHERE season = %s AND matchup_period = %s
+                ORDER BY snapshot_ts DESC LIMIT 1
+            ), starters AS (
+                SELECT l.scoring_period, (side ->> 'teamId')::int AS team_id,
+                       e -> 'playerPoolEntry' -> 'player' AS player
+                FROM latest l,
+                     jsonb_array_elements(l.payload -> 'schedule') m,
+                     LATERAL (VALUES (m -> 'home'), (m -> 'away')) s(side),
+                     jsonb_array_elements(side -> 'rosterForCurrentScoringPeriod' -> 'entries') e
+                WHERE (m ->> 'matchupPeriodId')::int = %s
+                  AND (e ->> 'lineupSlotId')::int NOT IN (20, 21)  -- bench, IR
+            )
+            SELECT p.team_id, p.player ->> 'fullName' AS player_name,
+                   (p.player ->> 'defaultPositionId')::int = 16 AS is_defense, g.kickoff
+            FROM starters p
+            JOIN matchupflow.nfl_games g
+              ON g.season = %s AND g.scoring_period = p.scoring_period AND NOT g.time_tbd
+             AND (p.player ->> 'proTeamId')::int IN (g.home_team_id, g.away_team_id)
+            ORDER BY g.kickoff, (p.player ->> 'defaultPositionId')::int, player_name
+            """,
+            (season, matchup_period, matchup_period, season),
+        )
+    except Exception:  # the planner has not stored who plays in each game yet
+        return pd.DataFrame(columns=["team_id", "player_name", "is_defense", "kickoff"])
 
 
 def carry_forward(df: pd.DataFrame) -> pd.DataFrame:
@@ -260,6 +312,37 @@ def st_escape(s) -> str:
 # ------------------------------------------------------------------------ charts
 
 
+def initial_name(full: str, is_defense: bool) -> str:
+    """"Ja'Kobi Lane" -> "J. Lane". Initials keep the league's many Allens apart."""
+    last = short_name(full, "D/ST" if is_defense else None)
+    return last if is_defense or last == full else f"{full[0]}. {last}"
+
+
+def lineup_lane(lineups: pd.DataFrame, team_ids: list[int], colors: list[str], axis: WeekAxis) -> str:
+    """Each team's starters by game window, as HTML columns that line up with the chart."""
+    lineups = lineups[lineups["team_id"].isin(team_ids)]
+    if lineups.empty:
+        return ""
+    window = lineups["kickoff"].map(axis.window_of)
+    # Column edges are the window lines, plus the chart's 1% of padding at both ends.
+    edges = [-axis.width * 0.01, *(axis[w] for w in axis.windows), axis.width * 1.01]
+    columns = " ".join(f"minmax(0,{b - a:.1f}fr)" for a, b in zip(edges, edges[1:]))
+    cells = []
+    for i, start in enumerate(axis.windows):
+        who = ""
+        for team_id, color in zip(team_ids, colors):
+            p = lineups[(window == i) & (lineups["team_id"] == team_id)]
+            names = [f"<span title='{st_escape(r.player_name)}'>"
+                     f"{st_escape(initial_name(r.player_name, r.is_defense))}</span>" for r in p.itertuples()]
+            if names:
+                who += f"<div class='who' style='color:{color}'>{', '.join(names)}</div>"
+        if who:
+            when = window_label(start).replace("<br>", " ")
+            cells.append(f"<div class='mf-win' style='grid-column:{i + 2}'><div class='when'>{when}</div>{who}</div>")
+    return (f"<div class='mf-lane-box'><div class='mf-lane' style='grid-template-columns:{columns}'>"
+            f"{''.join(cells)}</div></div>")
+
+
 def base_layout(fig: go.Figure, height: int, axis: WeekAxis, y_range, right_margin: int, small: bool):
     fig.update_layout(
         height=height, margin=dict(l=8, r=right_margin, t=8, b=8), hovermode="x unified",
@@ -351,7 +434,11 @@ def h2h_chart(df, team_ids, colors, axis, y_range, swings, size: str):
                 bgcolor="rgba(128,128,128,0.08)",
             )
     height = {"large": 430, "medium": 340, "small": 220}[size]
-    return base_layout(fig, height, axis, y_range, 12, small)
+    base_layout(fig, height, axis, y_range, 12, small)
+    if not small:  # fixed side margins, which the names above the chart are lined up with
+        fig.update_layout(margin_l=56)
+        fig.update_yaxes(automargin=False)
+    return fig
 
 
 def allplay_chart(df, team_ids, color_of, axis, swings, winners, muted):
@@ -420,6 +507,9 @@ def render_h2h(g: Group, df, ctx, size: str):
     )
     st.markdown(f"<div class='mf-need'>{md_bold(what_they_need(row_tuple(a), row_tuple(b)))}</div>",
                 unsafe_allow_html=True)
+    lane = lineup_lane(ctx["lineups"], team_ids, colors, ctx["axis"]) if size != "small" else ""
+    if lane:
+        st.markdown(lane, unsafe_allow_html=True)
     st.plotly_chart(
         h2h_chart(df, team_ids, colors, ctx["axis"], ctx["y_range"],
                   ctx["swings"], size),
@@ -544,11 +634,12 @@ def render_week(season: int, week: int, my_team: int | None) -> None:
     ctx = {
         "palette": PALETTE[theme], "muted": MUTED[theme], "axis": axis,
         "y_range": [0, top * 1.08], "swings": find_swings(load_players(season, week)),
-        "my_team": my_team,
+        "my_team": my_team, "lineups": load_lineups(season, week),
     }
     last = df["snapshot_ts"].max()
     st.caption(
         "Thick lines are ESPN's live projection, thin lines are points scored, dots mark big player swings. "
+        "Names show each team's starters by game window. "
         f"Updated {last.strftime('%a %b %-d, %-I:%M %p')} ET."
     )
 

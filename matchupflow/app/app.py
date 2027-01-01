@@ -10,7 +10,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from db import query
-from week_axis import WeekAxis, week_axis, window_label
+from week_axis import WeekAxis, week_axis
 
 ET = ZoneInfo("America/New_York")
 # A starter gaining (or losing) at least this much between polls is a swing worth a callout.
@@ -22,6 +22,8 @@ PALETTE = {
     "light": ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"],
     "dark": ["#338ced", "#e76624", "#00a888", "#d28e05", "#e24d8b", "#0aac23", "#9887ef", "#eb6263"],
 }
+# The .mf-lane styles below repeat these numbers.
+CHART_MARGIN = dict(l=56, r=12, t=8, b=48)
 MUTED = {"light": "#b5b5b5", "dark": "#5c5c5c"}
 
 st.set_page_config(page_title="MatchupFlow", layout="wide")
@@ -40,23 +42,25 @@ st.markdown(
       .mf-need { font-size: .9rem; margin-top: .25rem; }
       .mf-swatch { display: inline-block; width: .7em; height: .7em; border-radius: 2px;
                    margin-right: .35em; vertical-align: baseline; }
-      /* Who plays when: names hang from each game window's line, above the chart.
-         The side margins match the chart's, so the columns line up with its grid lines. */
-      .mf-lane-box { container-type: inline-size; }
-      .mf-lane { display: grid; margin: .25rem 12px 0 56px; font-size: .72rem; line-height: 1.3; }
-      .mf-win { position: relative; padding: 0 4px 0 5px; }
-      .mf-win::before { content: ""; position: absolute; left: 0; top: 0; bottom: -2.25rem;
-                        border-left: 1px solid rgba(128,128,128,.15); }
-      .mf-win .when { display: none; }
-      .mf-win .who { opacity: .7; }
+      /* Who plays when: names drawn over the lower part of the chart, each window's block
+         starting at its grid line. The blocks share a top edge and the tallest one rests on
+         the axis, which keeps them under the projection lines. The offsets match the
+         chart's margins (CHART_MARGIN). */
+      .mf-lane-box { container-type: inline-size; position: relative; height: 0; pointer-events: none; }
+      .mf-lane { position: absolute; left: 56px; right: 12px; bottom: calc(1rem + 58px);
+                 display: grid; align-items: start; font-size: 11.5px; line-height: 1.3; }
+      .mf-win { grid-row: 1; padding: 0 4px 0 5px; }
+      .mf-win .who { opacity: .6; }
       .mf-win .who span { white-space: nowrap; }
-      /* Phones: the windows are too narrow for names, so list them by window instead. */
+      /* Phones: one name per line, with neighboring windows on two levels so that names can
+         run past the next grid line. */
       @container (max-width: 700px) {
-        .mf-lane { display: block; margin: .25rem 0 0 0; }
-        .mf-win { display: grid; grid-template-columns: 4.2rem 1fr; padding: 1px 0; }
-        .mf-win::before { display: none; }
-        .mf-win .when { display: block; opacity: .6; grid-row: span 2; }
-        .mf-win .who { grid-column: 2; }
+        .mf-lane { font-size: 9.5px; line-height: 1.2; }
+        .mf-win { padding: 0 0 2px 3px; }
+        .mf-win.low { grid-row: 2; }
+        .mf-win .who { opacity: .75; }
+        .mf-win .who span { display: block; }
+        .mf-win .who i { display: none; }
       }
     </style>
     """,
@@ -319,7 +323,7 @@ def initial_name(full: str, is_defense: bool) -> str:
 
 
 def lineup_lane(lineups: pd.DataFrame, team_ids: list[int], colors: list[str], axis: WeekAxis) -> str:
-    """Each team's starters by game window, as HTML columns that line up with the chart."""
+    """Each team's starters by game window, as HTML columns laid over the chart."""
     lineups = lineups[lineups["team_id"].isin(team_ids)]
     if lineups.empty:
         return ""
@@ -327,18 +331,19 @@ def lineup_lane(lineups: pd.DataFrame, team_ids: list[int], colors: list[str], a
     # Column edges are the window lines, plus the chart's 1% of padding at both ends.
     edges = [-axis.width * 0.01, *(axis[w] for w in axis.windows), axis.width * 1.01]
     columns = " ".join(f"minmax(0,{b - a:.1f}fr)" for a, b in zip(edges, edges[1:]))
+    # On phones the longest block and every second window from it take the lower level.
+    longest = window.value_counts().idxmax()
     cells = []
-    for i, start in enumerate(axis.windows):
+    for i in range(len(axis.windows)):
         who = ""
         for team_id, color in zip(team_ids, colors):
             p = lineups[(window == i) & (lineups["team_id"] == team_id)]
-            names = [f"<span title='{st_escape(r.player_name)}'>"
-                     f"{st_escape(initial_name(r.player_name, r.is_defense))}</span>" for r in p.itertuples()]
+            names = [f"<span>{st_escape(initial_name(r.player_name, r.is_defense))}</span>" for r in p.itertuples()]
             if names:
-                who += f"<div class='who' style='color:{color}'>{', '.join(names)}</div>"
+                who += f"<div class='who' style='color:{color}'>{'<i>, </i>'.join(names)}</div>"
         if who:
-            when = window_label(start).replace("<br>", " ")
-            cells.append(f"<div class='mf-win' style='grid-column:{i + 2}'><div class='when'>{when}</div>{who}</div>")
+            level = " low" if (i - longest) % 2 == 0 else ""
+            cells.append(f"<div class='mf-win{level}' style='grid-column:{i + 2}'>{who}</div>")
     return (f"<div class='mf-lane-box'><div class='mf-lane' style='grid-template-columns:{columns}'>"
             f"{''.join(cells)}</div></div>")
 
@@ -435,8 +440,9 @@ def h2h_chart(df, team_ids, colors, axis, y_range, swings, size: str):
             )
     height = {"large": 430, "medium": 340, "small": 220}[size]
     base_layout(fig, height, axis, y_range, 12, small)
-    if not small:  # fixed side margins, which the names above the chart are lined up with
-        fig.update_layout(margin_l=56)
+    if not small:  # fixed margins, which the names over the chart are lined up with
+        fig.update_layout(margin=CHART_MARGIN)
+        fig.update_xaxes(automargin=False)
         fig.update_yaxes(automargin=False)
     return fig
 
@@ -507,15 +513,15 @@ def render_h2h(g: Group, df, ctx, size: str):
     )
     st.markdown(f"<div class='mf-need'>{md_bold(what_they_need(row_tuple(a), row_tuple(b)))}</div>",
                 unsafe_allow_html=True)
-    lane = lineup_lane(ctx["lineups"], team_ids, colors, ctx["axis"]) if size != "small" else ""
-    if lane:
-        st.markdown(lane, unsafe_allow_html=True)
     st.plotly_chart(
         h2h_chart(df, team_ids, colors, ctx["axis"], ctx["y_range"],
                   ctx["swings"], size),
         width="stretch", key=f"h2h-{g.group_id}-{size}",
         config={"displayModeBar": False},
     )
+    lane = lineup_lane(ctx["lineups"], team_ids, colors, ctx["axis"]) if size != "small" else ""
+    if lane:
+        st.markdown(lane, unsafe_allow_html=True)
 
 
 def row_tuple(r: pd.Series):
